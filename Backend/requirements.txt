@@ -5,3 +5,9 @@ pymongo
 google-genai
 python-dotenv
 python-multipart
+python-docx
+python-pptx
+openpyxl
+beautifulsoup4
+httpx
+youtube-transcript-api

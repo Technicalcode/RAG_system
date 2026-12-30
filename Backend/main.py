@@ -2,8 +2,15 @@ import os
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from pdf_utils import extract_and_chunk_pdf
-from rag_utils import generate_answer, save_pdf_chunks, search_similar_chunks
+from extractors import SUPPORTED_EXTENSIONS, extract_file_chunks, extract_url_chunks
+from rag_utils import (
+    delete_chat,
+    generate_answer,
+    list_chats,
+    save_chat,
+    save_pdf_chunks,
+    search_similar_chunks,
+)
 
 app = FastAPI(title="StudyMate API")
 
@@ -23,6 +30,18 @@ app.add_middleware(
 
 class AskRequest(BaseModel):
     question: str
+    language: str = "english"
+
+
+class UrlRequest(BaseModel):
+    url: str
+
+
+class SaveChatRequest(BaseModel):
+    chat_id: str
+    title: str
+    filename: str | None = None
+    messages: list[dict]
 
 
 @app.get("/health")
@@ -31,20 +50,45 @@ def health_check():
 
 
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Please upload a valid PDF file.")
+async def upload_file(file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(SUPPORTED_EXTENSIONS):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file. Allowed: {', '.join(SUPPORTED_EXTENSIONS)}",
+        )
 
     file_bytes = await file.read()
-    total_pages, chunks = extract_and_chunk_pdf(file_bytes, chunk_size=800, overlap=150)
+    total_pages, chunks = extract_file_chunks(file.filename, file_bytes)
 
     if not chunks:
-        raise HTTPException(status_code=400, detail="No extractable text found in this PDF.")
+        raise HTTPException(status_code=400, detail="No extractable text found in this file.")
 
     saved_count = save_pdf_chunks(file.filename, chunks)
 
     return {
         "filename": file.filename,
+        "total_pages": total_pages,
+        "chunks_saved": saved_count,
+    }
+
+
+@app.post("/upload-url")
+def upload_url(payload: UrlRequest):
+    url = payload.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Please enter a valid http/https URL.")
+
+    try:
+        source_name, total_pages, chunks = extract_url_chunks(url)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read URL: {exc}") from exc
+
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No extractable text found at this URL.")
+
+    saved_count = save_pdf_chunks(source_name, chunks)
+    return {
+        "filename": source_name,
         "total_pages": total_pages,
         "chunks_saved": saved_count,
     }
@@ -64,4 +108,31 @@ def ask_question(payload: AskRequest):
     question = payload.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-    return generate_answer(question)
+    return generate_answer(question, language=payload.language)
+
+
+@app.get("/chats")
+def get_chats():
+    return {"chats": list_chats()}
+
+
+@app.post("/chats")
+def upsert_chat(payload: SaveChatRequest):
+    chat_id = payload.chat_id.strip()
+    if not chat_id:
+        raise HTTPException(status_code=400, detail="chat_id cannot be empty.")
+    saved = save_chat(
+        chat_id=chat_id,
+        title=payload.title.strip() or "New Chat",
+        filename=payload.filename,
+        messages=payload.messages,
+    )
+    return {"chat": saved}
+
+
+@app.delete("/chats/{chat_id}")
+def remove_chat(chat_id: str):
+    deleted = delete_chat(chat_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    return {"status": "deleted", "chat_id": chat_id}
